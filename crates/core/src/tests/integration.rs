@@ -11,7 +11,8 @@ use solana_account::Account;
 use solana_account_decoder::{UiAccountData, UiAccountEncoding, parse_account_data::ParsedAccount};
 use solana_address_lookup_table_interface::state::{AddressLookupTable, LookupTableMeta};
 use solana_client::{
-    nonblocking::rpc_client::RpcClient, rpc_config::RpcSimulateTransactionConfig,
+    nonblocking::rpc_client::RpcClient,
+    rpc_config::{RpcSimulateTransactionConfig, RpcTransactionConfig},
     rpc_response::RpcLogsResponse,
 };
 use solana_clock::{Clock, Slot};
@@ -55,7 +56,9 @@ use crate::{
     },
     runloops::start_local_surfnet_runloop,
     storage::tests::TestType,
-    surfnet::{SignatureSubscriptionType, locker::SurfnetSvmLocker, svm::SurfnetSvm},
+    surfnet::{
+        GetTransactionResult, SignatureSubscriptionType, locker::SurfnetSvmLocker, svm::SurfnetSvm,
+    },
     tests::helpers::get_free_port,
     types::{TimeTravelConfig, TransactionLoadedAddresses},
 };
@@ -7363,11 +7366,23 @@ async fn test_get_signatures_for_address_intra_slot_order() {
     let (status_tx_2, status_rx_2) = crossbeam_unbounded::<TransactionStatusEvent>();
 
     svm_locker
-        .process_transaction(&None, VersionedTransaction::from(tx_1), status_tx_1, true, true)
+        .process_transaction(
+            &None,
+            VersionedTransaction::from(tx_1),
+            status_tx_1,
+            true,
+            true,
+        )
         .await
         .unwrap();
     svm_locker
-        .process_transaction(&None, VersionedTransaction::from(tx_2), status_tx_2, true, true)
+        .process_transaction(
+            &None,
+            VersionedTransaction::from(tx_2),
+            status_tx_2,
+            true,
+            true,
+        )
         .await
         .unwrap();
 
@@ -7410,5 +7425,56 @@ async fn test_get_signatures_for_address_intra_slot_order() {
     assert_eq!(
         signatures_first, signatures_second,
         "Repeated getSignaturesForAddress calls should be stable and deterministic"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_get_transaction_recent_processed_slot_has_nonzero_block_time() {
+    let (svm_instance, _simnet_events_rx, _geyser_events_rx) = SurfnetSvm::default();
+    let svm_locker = SurfnetSvmLocker::new(svm_instance);
+
+    let payer = Keypair::new();
+    let recipient = Pubkey::new_unique();
+    svm_locker
+        .airdrop(&payer.pubkey(), LAMPORTS_PER_SOL)
+        .unwrap()
+        .unwrap();
+
+    let recent_blockhash = svm_locker.with_svm_reader(|svm| svm.latest_blockhash());
+    let tx = Transaction::new_signed_with_payer(
+        &[system_instruction::transfer(
+            &payer.pubkey(),
+            &recipient,
+            1_000,
+        )],
+        Some(&payer.pubkey()),
+        &[&payer],
+        recent_blockhash,
+    );
+    let signature = tx.signatures[0];
+
+    let (status_tx, status_rx) = crossbeam_unbounded::<TransactionStatusEvent>();
+    svm_locker
+        .process_transaction(&None, VersionedTransaction::from(tx), status_tx, true, true)
+        .await
+        .unwrap();
+
+    match status_rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(TransactionStatusEvent::Success(_)) => {}
+        other => panic!("Transaction should be processed successfully: {other:?}"),
+    }
+
+    let result = svm_locker
+        .get_transaction_local(&signature, &RpcTransactionConfig::default())
+        .unwrap();
+    let GetTransactionResult::FoundTransaction(_, tx, _) = result else {
+        panic!("Transaction should be available locally right after processing");
+    };
+    let block_time = tx
+        .block_time
+        .expect("getTransaction should include block_time for local processed tx");
+    assert!(
+        block_time > 0,
+        "block_time should not be zero for recent processed transactions"
     );
 }

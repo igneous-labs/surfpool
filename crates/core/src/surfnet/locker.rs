@@ -979,11 +979,18 @@ impl SurfnetSvmLocker {
 
             let (transaction_with_status_meta, _) = entry.expect_processed();
             let slot = transaction_with_status_meta.slot;
-            let block_time = svm_reader
-                .blocks
-                .get(&slot)?
-                .map(|b| (b.block_time / 1_000) as UnixTimestamp)
-                .unwrap_or(0);
+            let block_time = match svm_reader.blocks.get(&slot)? {
+                Some(block) => (block.block_time / 1_000) as UnixTimestamp,
+                None => {
+                    // Recent processed transactions may not have a materialized block header yet.
+                    // Fall back to deterministic sparse-slot time computation.
+                    if svm_reader.is_slot_in_valid_range(slot) {
+                        (svm_reader.calculate_block_time_for_slot(slot) / 1_000) as UnixTimestamp
+                    } else {
+                        0
+                    }
+                }
+            };
             let encoded = transaction_with_status_meta.encode(
                 config.encoding.unwrap_or(UiTransactionEncoding::JsonParsed),
                 config.max_supported_transaction_version,
