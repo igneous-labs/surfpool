@@ -7238,3 +7238,83 @@ async fn test_instruction_profiling_does_not_mutate_state(test_type: TestType) {
         "Transaction count should increment after processing (even for failed tx)"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_duplicate_send_transaction_is_deduped() {
+    let (svm_instance, _simnet_events_rx, _geyser_events_rx) = SurfnetSvm::default();
+    let svm_locker = SurfnetSvmLocker::new(svm_instance);
+
+    let payer = Keypair::new();
+    let created = Keypair::new();
+    let owner = Pubkey::new_unique();
+
+    svm_locker
+        .airdrop(&payer.pubkey(), LAMPORTS_PER_SOL)
+        .unwrap()
+        .unwrap();
+
+    let initial_transactions_processed =
+        svm_locker.with_svm_reader(|svm| svm.transactions_processed);
+    let rent = svm_locker.with_svm_reader(|svm| svm.inner.minimum_balance_for_rent_exemption(8));
+    let recent_blockhash = svm_locker.with_svm_reader(|svm| svm.latest_blockhash());
+    let create_ix =
+        system_instruction::create_account(&payer.pubkey(), &created.pubkey(), rent, 8, &owner);
+    let tx = Transaction::new_signed_with_payer(
+        &[create_ix],
+        Some(&payer.pubkey()),
+        &[&payer, &created],
+        recent_blockhash,
+    );
+    let tx = VersionedTransaction::from(tx);
+
+    let (status_tx_1, status_rx_1) = crossbeam_unbounded::<TransactionStatusEvent>();
+    let (status_tx_2, status_rx_2) = crossbeam_unbounded::<TransactionStatusEvent>();
+
+    let locker_1 = svm_locker.clone();
+    let tx_1 = tx.clone();
+    let task_1 = tokio::spawn(async move {
+        let remote_ctx = None;
+        locker_1
+            .process_transaction(&remote_ctx, tx_1, status_tx_1, false, true)
+            .await
+    });
+
+    let locker_2 = svm_locker.clone();
+    let tx_2 = tx.clone();
+    let task_2 = tokio::spawn(async move {
+        let remote_ctx = None;
+        locker_2
+            .process_transaction(&remote_ctx, tx_2, status_tx_2, false, true)
+            .await
+    });
+
+    assert!(task_1.await.unwrap().is_ok());
+    assert!(task_2.await.unwrap().is_ok());
+
+    match status_rx_1.recv_timeout(Duration::from_secs(3)) {
+        Ok(TransactionStatusEvent::Success(_)) => {}
+        Ok(other) => panic!("First send should be successful, got: {other:?}"),
+        Err(e) => panic!("Did not receive first status update: {e}"),
+    }
+
+    match status_rx_2.recv_timeout(Duration::from_secs(3)) {
+        Ok(TransactionStatusEvent::Success(_)) => {}
+        Ok(other) => panic!("Duplicate send should be deduped as success, got: {other:?}"),
+        Err(e) => panic!("Did not receive second status update: {e}"),
+    }
+
+    let created_account = svm_locker
+        .get_account_local(&created.pubkey())
+        .inner
+        .map_account()
+        .unwrap();
+    assert_eq!(created_account.owner, owner);
+    assert_eq!(created_account.data.len(), 8);
+
+    let final_transactions_processed = svm_locker.with_svm_reader(|svm| svm.transactions_processed);
+    assert_eq!(
+        final_transactions_processed,
+        initial_transactions_processed + 1,
+        "Duplicate transaction should be executed only once"
+    );
+}

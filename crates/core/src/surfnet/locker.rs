@@ -1017,6 +1017,27 @@ impl SurfnetSvmLocker {
     ) -> SurfpoolResult<()> {
         let do_propagate_status_updates = true;
         let signature = transaction.signatures[0];
+        let is_duplicate = self.with_svm_writer(|svm_writer| {
+            if svm_writer.in_flight_signatures.contains(&signature) {
+                return Ok::<bool, SurfpoolError>(true);
+            }
+            if svm_writer
+                .transactions
+                .get(&signature.to_string())?
+                .is_some()
+            {
+                return Ok::<bool, SurfpoolError>(true);
+            }
+            svm_writer.in_flight_signatures.insert(signature);
+            Ok::<bool, SurfpoolError>(false)
+        })?;
+        if is_duplicate {
+            let _ = status_tx.try_send(TransactionStatusEvent::Success(
+                TransactionConfirmationStatus::Processed,
+            ));
+            return Ok(());
+        }
+
         let profile_result = match self
             .fetch_all_tx_accounts_then_process_tx_returning_profile_res(
                 remote_ctx,
@@ -1030,6 +1051,9 @@ impl SurfnetSvmLocker {
         {
             Ok(result) => result,
             Err(e) => {
+                self.with_svm_writer(|svm_writer| {
+                    svm_writer.in_flight_signatures.remove(&signature);
+                });
                 // Ensure the status channel always receives a response to prevent
                 // the RPC handler from hanging on recv() when errors occur during
                 // account fetching, ALT resolution, or other pre-processing steps.
@@ -1039,6 +1063,9 @@ impl SurfnetSvmLocker {
                 return Err(e);
             }
         };
+        self.with_svm_writer(|svm_writer| {
+            svm_writer.in_flight_signatures.remove(&signature);
+        });
 
         self.with_svm_writer(|svm_writer| {
             svm_writer.write_executed_profile_result(signature, profile_result)

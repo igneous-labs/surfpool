@@ -292,6 +292,8 @@ pub struct SurfnetSvm {
     pub account_update_slots: HashMap<Pubkey, Slot>,
     pub streamed_accounts: Box<dyn Storage<String, bool>>,
     pub recent_blockhashes: VecDeque<(SyntheticBlockhash, i64)>,
+    /// Signatures currently being processed to prevent duplicate concurrent execution.
+    pub in_flight_signatures: HashSet<Signature>,
     pub scheduled_overrides: Box<dyn Storage<u64, Vec<OverrideInstance>>>,
     /// Tracks accounts that have been explicitly closed by the user.
     /// These accounts will not be fetched from mainnet even if they don't exist in the local cache.
@@ -416,6 +418,7 @@ impl SurfnetSvm {
             runbook_executions: self.runbook_executions.clone(),
             account_update_slots: self.account_update_slots.clone(),
             recent_blockhashes: self.recent_blockhashes.clone(),
+            in_flight_signatures: self.in_flight_signatures.clone(),
             closed_accounts: self.closed_accounts.clone(),
             genesis_slot: self.genesis_slot,
             genesis_updated_at: self.genesis_updated_at,
@@ -614,6 +617,7 @@ impl SurfnetSvm {
             account_update_slots: HashMap::new(),
             streamed_accounts: streamed_accounts_db,
             recent_blockhashes: VecDeque::new(),
+            in_flight_signatures: HashSet::new(),
             scheduled_overrides: scheduled_overrides_db,
             closed_accounts: HashSet::new(),
             genesis_slot: 0, // Will be updated when connecting to remote network
