@@ -1789,21 +1789,45 @@ impl Full for SurfpoolFullRpc {
                 Ok(tx_info) => {
                     let mut accounts = None;
                     if let Some(observed_accounts) = config.accounts {
+                        let account_info_config = RpcAccountInfoConfig {
+                            encoding: observed_accounts.encoding,
+                            ..Default::default()
+                        };
                         let mut ui_accounts = vec![];
                         for observed_pubkey in observed_accounts.addresses.iter() {
-                            let mut ui_account = None;
-                            for (updated_pubkey, account) in tx_info.post_accounts.iter() {
-                                if observed_pubkey.eq(&updated_pubkey.to_string()) {
-                                    ui_account = Some(
+                            let mut ui_account = tx_info.post_accounts.iter().find_map(
+                                |(updated_pubkey, account)| {
+                                    observed_pubkey.eq(&updated_pubkey.to_string()).then(|| {
                                         svm_locker
                                             .account_to_rpc_keyed_account(
                                                 updated_pubkey,
                                                 account,
-                                                &RpcAccountInfoConfig::default(),
+                                                &account_info_config,
                                                 None,
                                             )
-                                            .account,
-                                    );
+                                            .account
+                                    })
+                                },
+                            );
+
+                            // post_accounts only includes writable message accounts. For requested
+                            // readonly or otherwise unchanged accounts, fall back to local state.
+                            if ui_account.is_none() {
+                                if let Ok(pubkey) = Pubkey::from_str(observed_pubkey) {
+                                    if let Ok(account) =
+                                        svm_locker.get_account_local(&pubkey).inner.map_account()
+                                    {
+                                        ui_account = Some(
+                                            svm_locker
+                                                .account_to_rpc_keyed_account(
+                                                    &pubkey,
+                                                    &account,
+                                                    &account_info_config,
+                                                    None,
+                                                )
+                                                .account,
+                                        );
+                                    }
                                 }
                             }
                             ui_accounts.push(ui_account);
@@ -2505,6 +2529,7 @@ mod tests {
 
     use base64::{Engine, prelude::BASE64_STANDARD};
     use crossbeam_channel::Receiver;
+    use solana_account::Account as SolanaAccount;
     use solana_account_decoder::{UiAccount, UiAccountData, UiAccountEncoding};
     use solana_client::rpc_config::RpcSimulateTransactionAccountsConfig;
     use solana_commitment_config::CommitmentConfig;
@@ -3006,6 +3031,95 @@ mod tests {
             "Wrong account content"
         );
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_simulate_transaction_returns_requested_vote_account_from_local_state() {
+        let payer = Keypair::new();
+        let recipient = Pubkey::new_unique();
+        let vote_account_pubkey = Pubkey::new_unique();
+        let vote_account_data = vec![1, 2, 3, 4, 5];
+        let vote_account_lamports = 4_242;
+        let setup = TestSetup::new(SurfpoolFullRpc);
+        let recent_blockhash = setup
+            .context
+            .svm_locker
+            .with_svm_reader(|svm_reader| svm_reader.latest_blockhash());
+
+        let _ = setup
+            .rpc
+            .request_airdrop(
+                Some(setup.context.clone()),
+                payer.pubkey().to_string(),
+                2 * LAMPORTS_PER_SOL,
+                None,
+            )
+            .unwrap();
+
+        setup.context.svm_locker.with_svm_writer(|svm_writer| {
+            svm_writer
+                .set_account(
+                    &vote_account_pubkey,
+                    SolanaAccount {
+                        lamports: vote_account_lamports,
+                        data: vote_account_data.clone(),
+                        owner: solana_sdk_ids::vote::id(),
+                        executable: false,
+                        rent_epoch: 0,
+                    },
+                )
+                .unwrap();
+        });
+
+        let tx = build_legacy_transaction(
+            &payer.pubkey(),
+            &[&payer.insecure_clone()],
+            &[system_instruction::transfer(
+                &payer.pubkey(),
+                &recipient,
+                LAMPORTS_PER_SOL,
+            )],
+            &recent_blockhash,
+        );
+
+        let simulation_res = setup
+            .rpc
+            .simulate_transaction(
+                Some(setup.context),
+                bs58::encode(bincode::serialize(&tx).unwrap()).into_string(),
+                Some(RpcSimulateTransactionConfig {
+                    sig_verify: true,
+                    replace_recent_blockhash: false,
+                    commitment: Some(CommitmentConfig::finalized()),
+                    encoding: None,
+                    accounts: Some(RpcSimulateTransactionAccountsConfig {
+                        encoding: None,
+                        addresses: vec![vote_account_pubkey.to_string()],
+                    }),
+                    min_context_slot: None,
+                    inner_instructions: false,
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(simulation_res.value.err, None);
+        assert_eq!(
+            simulation_res.value.accounts,
+            Some(vec![Some(UiAccount {
+                lamports: vote_account_lamports,
+                data: UiAccountData::Binary(
+                    BASE64_STANDARD.encode(vote_account_data),
+                    UiAccountEncoding::Base64
+                ),
+                owner: solana_sdk_ids::vote::id().to_string(),
+                executable: false,
+                rent_epoch: 0,
+                space: Some(5),
+            })]),
+            "Readonly vote account requested in simulation should not be null"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_simulate_transaction_no_signers_err() {
         let payer = Keypair::new();
