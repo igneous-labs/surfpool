@@ -790,18 +790,15 @@ impl SurfnetSvmLocker {
 
             let config = config.clone().unwrap_or_default();
             let limit = config.limit.unwrap_or(1000);
+            let min_context_slot = config.min_context_slot.unwrap_or_default();
+            let before_signature = config.before.clone();
+            let until_signature = config.until.clone();
 
-            let config_before = config.before.clone();
-            let config_until = config.until.clone();
-
-            let mut before_slot = None;
-            let mut until_slot = None;
-
-            let sigs: Vec<_> = svm_reader
+            let mut sigs: Vec<_> = svm_reader
                 .transactions
                 .into_iter()
                 .map(|iter| {
-                    iter.filter_map(|(sig, status)| {
+                    iter.filter_map(|(signature, status)| {
                         let (
                             TransactionWithStatusMeta {
                                 slot,
@@ -811,25 +808,13 @@ impl SurfnetSvmLocker {
                             _,
                         ) = status.expect_processed();
 
-                        if *slot < config.clone().min_context_slot.unwrap_or_default() {
+                        if *slot < min_context_slot {
                             return None;
                         }
-
-                        if Some(sig.clone()) == config_before {
-                            before_slot = Some(*slot);
-                        }
-
-                        if Some(sig.clone()) == config_until {
-                            until_slot = Some(*slot);
-                        }
-
-                        // Check if the pubkey is a signer
-
                         if !transaction.message.static_account_keys().contains(pubkey) {
                             return None;
                         }
 
-                        // Determine confirmation status
                         let confirmation_status = match current_slot {
                             cs if cs == *slot => SolanaTransactionConfirmationStatus::Processed,
                             cs if cs < *slot + FINALIZATION_SLOT_THRESHOLD => {
@@ -847,33 +832,83 @@ impl SurfnetSvmLocker {
                             memo: None,
                             block_time: None,
                             confirmation_status: Some(confirmation_status),
-                            signature: sig,
+                            signature,
                         })
                     })
                     .collect()
                 })
                 .unwrap_or_default();
 
-            sigs.into_iter()
-                .filter(|sig| {
-                    if config.before.is_none() && config.until.is_none() {
-                        return true;
-                    }
+            // Build stable intra-slot ordering sources:
+            // 1) in-flight queue order for currently processed/unconfirmed txs
+            // 2) block signature order for confirmed/finalized txs
+            let queued_signature_positions: HashMap<String, usize> = svm_reader
+                .transactions_queued_for_confirmation
+                .iter()
+                .enumerate()
+                .map(|(idx, (tx, _, _))| (tx.signatures[0].to_string(), idx))
+                .collect();
 
-                    if config.before.is_some() && before_slot > Some(sig.slot) {
-                        return true;
-                    }
+            let slots_with_matches: HashSet<Slot> = sigs.iter().map(|s| s.slot).collect();
+            let mut block_signature_positions: HashMap<Slot, HashMap<String, usize>> =
+                HashMap::new();
+            for slot in slots_with_matches {
+                if let Ok(Some(block)) = svm_reader.blocks.get(&slot) {
+                    let positions = block
+                        .signatures
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, signature)| (signature.to_string(), idx))
+                        .collect::<HashMap<_, _>>();
+                    block_signature_positions.insert(slot, positions);
+                }
+            }
 
-                    if config.until.is_some() && until_slot < Some(sig.slot) {
-                        return true;
-                    }
-
-                    false
+            // Newest first:
+            // - newer slot first
+            // - within same slot, later transaction-in-slot first
+            // - stable signature tie-breaker
+            sigs.sort_by(|a, b| {
+                b.slot.cmp(&a.slot).then_with(|| {
+                    let a_position = queued_signature_positions
+                        .get(&a.signature)
+                        .copied()
+                        .or_else(|| {
+                            block_signature_positions
+                                .get(&a.slot)
+                                .and_then(|slot_positions| slot_positions.get(&a.signature))
+                                .copied()
+                        })
+                        .unwrap_or_default();
+                    let b_position = queued_signature_positions
+                        .get(&b.signature)
+                        .copied()
+                        .or_else(|| {
+                            block_signature_positions
+                                .get(&b.slot)
+                                .and_then(|slot_positions| slot_positions.get(&b.signature))
+                                .copied()
+                        })
+                        .unwrap_or_default();
+                    b_position
+                        .cmp(&a_position)
+                        .then_with(|| b.signature.cmp(&a.signature))
                 })
-                // order from most recent to least recent
-                .sorted_by(|a, b| b.slot.cmp(&a.slot))
-                .take(limit)
-                .collect()
+            });
+
+            if let Some(before) = before_signature {
+                if let Some(pos) = sigs.iter().position(|s| s.signature == before) {
+                    sigs = sigs.into_iter().skip(pos + 1).collect();
+                }
+            }
+
+            if let Some(until) = until_signature {
+                if let Some(pos) = sigs.iter().position(|s| s.signature == until) {
+                    sigs.truncate(pos + 1);
+                }
+            }
+
+            sigs.into_iter().take(limit).collect()
         })
     }
 

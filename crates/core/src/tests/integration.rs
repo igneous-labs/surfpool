@@ -7318,3 +7318,97 @@ async fn test_duplicate_send_transaction_is_deduped() {
         "Duplicate transaction should be executed only once"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_get_signatures_for_address_intra_slot_order() {
+    let (svm_instance, _simnet_events_rx, _geyser_events_rx) = SurfnetSvm::default();
+    let svm_locker = SurfnetSvmLocker::new(svm_instance);
+
+    let payer = Keypair::new();
+    let recipient_1 = Pubkey::new_unique();
+    let recipient_2 = Pubkey::new_unique();
+
+    svm_locker
+        .airdrop(&payer.pubkey(), LAMPORTS_PER_SOL)
+        .unwrap()
+        .unwrap();
+    // Move airdrop into a prior slot so it doesn't interfere with intra-slot assertions.
+    svm_locker.confirm_current_block(&None).await.unwrap();
+
+    let recent_blockhash = svm_locker.with_svm_reader(|svm| svm.latest_blockhash());
+    let tx_1 = Transaction::new_signed_with_payer(
+        &[system_instruction::transfer(
+            &payer.pubkey(),
+            &recipient_1,
+            1_000,
+        )],
+        Some(&payer.pubkey()),
+        &[&payer],
+        recent_blockhash,
+    );
+    let tx_2 = Transaction::new_signed_with_payer(
+        &[system_instruction::transfer(
+            &payer.pubkey(),
+            &recipient_2,
+            2_000,
+        )],
+        Some(&payer.pubkey()),
+        &[&payer],
+        recent_blockhash,
+    );
+    let sig_1 = tx_1.signatures[0].to_string();
+    let sig_2 = tx_2.signatures[0].to_string();
+
+    let (status_tx_1, status_rx_1) = crossbeam_unbounded::<TransactionStatusEvent>();
+    let (status_tx_2, status_rx_2) = crossbeam_unbounded::<TransactionStatusEvent>();
+
+    svm_locker
+        .process_transaction(&None, VersionedTransaction::from(tx_1), status_tx_1, true, true)
+        .await
+        .unwrap();
+    svm_locker
+        .process_transaction(&None, VersionedTransaction::from(tx_2), status_tx_2, true, true)
+        .await
+        .unwrap();
+
+    match status_rx_1.recv_timeout(Duration::from_secs(3)) {
+        Ok(TransactionStatusEvent::Success(_)) => {}
+        other => panic!("First tx should be processed successfully: {other:?}"),
+    }
+    match status_rx_2.recv_timeout(Duration::from_secs(3)) {
+        Ok(TransactionStatusEvent::Success(_)) => {}
+        other => panic!("Second tx should be processed successfully: {other:?}"),
+    }
+
+    // Materialize both txs into the same block/slot.
+    svm_locker.confirm_current_block(&None).await.unwrap();
+
+    let signatures_first = svm_locker
+        .get_signatures_for_address(&None, &payer.pubkey(), None)
+        .await
+        .unwrap()
+        .inner;
+    let signatures_second = svm_locker
+        .get_signatures_for_address(&None, &payer.pubkey(), None)
+        .await
+        .unwrap()
+        .inner;
+
+    let pos_1 = signatures_first
+        .iter()
+        .position(|s| s.signature == sig_1)
+        .expect("first tx signature should be present");
+    let pos_2 = signatures_first
+        .iter()
+        .position(|s| s.signature == sig_2)
+        .expect("second tx signature should be present");
+
+    assert!(
+        pos_2 < pos_1,
+        "Later tx in the same slot should be returned first (newest-first ordering)"
+    );
+    assert_eq!(
+        signatures_first, signatures_second,
+        "Repeated getSignaturesForAddress calls should be stable and deterministic"
+    );
+}
